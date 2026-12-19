@@ -15,11 +15,11 @@
 
 static void print(int fd, const char *message) {
     if (write(fd, message, strlen(message)) < 0) {
-        // сообщить об ошибке вывода уже некуда 
+        // сообщить об ошибке вывода уже некуда
     }
 }
 
-// Читает одну строку. 1 - прочитана, 0 - EOF, -1 - ошибка, -2 - слишком длинная
+// Читает одну строку. 1 - прочитана, 0 - EOF, -1 - ошибка, -2 - слишком длинная 
 static int read_line(char *buf, size_t size, size_t *len) {
     bool too_long = false;
     *len = 0;
@@ -33,7 +33,7 @@ static int read_line(char *buf, size_t size, size_t *len) {
         }
         if (n == 0) {
             if (*len == 0 && !too_long) return 0;
-            break;  // последняя строка без '\n'
+            break;
         }
         if (c == '\n') break;
 
@@ -66,10 +66,7 @@ static bool parse_number(const char *buf, size_t len, long long *result) {
     return true;
 }
 
-/*
-  Ждём ответа клиента. Обычный sem_wait завис бы навсегда, если клиент
-  упал, поэтому раз в 100 мс проверяем, жив ли он.
-*/
+
 static bool wait_client(sem_t *response, pid_t pid, int *wstatus, bool *reaped) {
     while (true) {
         struct timespec deadline;
@@ -85,7 +82,6 @@ static bool wait_client(sem_t *response, pid_t pid, int *wstatus, bool *reaped) 
 
         if (waitpid(pid, wstatus, WNOHANG) == pid) {
             *reaped = true;
-            /* клиент мог успеть сделать sem_post перед самым выходом */
             return sem_trywait(response) == 0;
         }
     }
@@ -110,7 +106,6 @@ int main(int argc, char *argv[]) {
     bool reaped = false;
     int wstatus = 0;
 
-
     shm_unlink(names.shm);
     sem_unlink(names.request);
     sem_unlink(names.response);
@@ -118,39 +113,71 @@ int main(int argc, char *argv[]) {
     int shm_fd = shm_open(names.shm, O_CREAT | O_EXCL | O_RDWR, 0600);
     if (shm_fd == -1) {
         print(STDERR_FILENO, "Error: shm_open failed.\n");
-        goto cleanup;
+        if (request != SEM_FAILED) sem_close(request);
+        if (response != SEM_FAILED) sem_close(response);
+        if (data != MAP_FAILED) munmap(data, sizeof(*data));
+        shm_unlink(names.shm);
+        sem_unlink(names.request);
+        sem_unlink(names.response);
+        return exit_code;
     }
+
     if (ftruncate(shm_fd, sizeof(*data)) == -1) {
         print(STDERR_FILENO, "Error: ftruncate failed.\n");
         close(shm_fd);
-        goto cleanup;
+        if (request != SEM_FAILED) sem_close(request);
+        if (response != SEM_FAILED) sem_close(response);
+        if (data != MAP_FAILED) munmap(data, sizeof(*data));
+        shm_unlink(names.shm);
+        sem_unlink(names.request);
+        sem_unlink(names.response);
+        return exit_code;
     }
+
     data = mmap(NULL, sizeof(*data), PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0);
-    close(shm_fd);  /* отображение остаётся и без дескриптора */
+    close(shm_fd);  
     if (data == MAP_FAILED) {
         print(STDERR_FILENO, "Error: mmap failed.\n");
-        goto cleanup;
+        if (request != SEM_FAILED) sem_close(request);
+        if (response != SEM_FAILED) sem_close(response);
+        if (data != MAP_FAILED) munmap(data, sizeof(*data));
+        shm_unlink(names.shm);
+        sem_unlink(names.request);
+        sem_unlink(names.response);
+        return exit_code;
     }
 
     request = sem_open(names.request, O_CREAT | O_EXCL, 0600, 0);
     response = sem_open(names.response, O_CREAT | O_EXCL, 0600, 0);
     if (request == SEM_FAILED || response == SEM_FAILED) {
         print(STDERR_FILENO, "Error: sem_open failed.\n");
-        goto cleanup;
+        if (request != SEM_FAILED) sem_close(request);
+        if (response != SEM_FAILED) sem_close(response);
+        if (data != MAP_FAILED) munmap(data, sizeof(*data));
+        shm_unlink(names.shm);
+        sem_unlink(names.request);
+        sem_unlink(names.response);
+        return exit_code;
     }
 
     pid = fork();
     if (pid == -1) {
         print(STDERR_FILENO, "Fork error.\n");
-        goto cleanup;
+        if (request != SEM_FAILED) sem_close(request);
+        if (response != SEM_FAILED) sem_close(response);
+        if (data != MAP_FAILED) munmap(data, sizeof(*data));
+        shm_unlink(names.shm);
+        sem_unlink(names.request);
+        sem_unlink(names.response);
+        return exit_code;
     }
+    
     if (pid == 0) {
         execl("./client", "client", argv[1], id, (char *)NULL);
         print(STDERR_FILENO, "Error while executing ./client.\n");
         _exit(EXIT_FAILURE);
     }
 
-    // ждём, пока клиент откроет файл, память и семафоры
     bool alive = wait_client(response, pid, &wstatus, &reaped);
 
     shm_unlink(names.shm);
@@ -164,7 +191,7 @@ int main(int argc, char *argv[]) {
         size_t len;
         int rc = read_line(line, sizeof(line), &len);
 
-        if (rc == 0) break;  // EOF 
+        if (rc == 0) break; 
         if (rc == -1) {
             print(STDERR_FILENO, "Error while reading.\n");
             failed = true;
@@ -196,7 +223,13 @@ int main(int argc, char *argv[]) {
         sem_post(request);
         if (waitpid(pid, &wstatus, 0) == -1) {
             print(STDERR_FILENO, "Waitpid error.\n");
-            goto cleanup;
+            if (request != SEM_FAILED) sem_close(request);
+            if (response != SEM_FAILED) sem_close(response);
+            if (data != MAP_FAILED) munmap(data, sizeof(*data));
+            shm_unlink(names.shm);
+            sem_unlink(names.request);
+            sem_unlink(names.response);
+            return exit_code;
         }
     }
 
@@ -208,14 +241,4 @@ int main(int argc, char *argv[]) {
         print(STDOUT_FILENO, "The descendant finished successfully.\n");
         exit_code = EXIT_SUCCESS;
     }
-
-cleanup:
-    if (request != SEM_FAILED) sem_close(request);
-    if (response != SEM_FAILED) sem_close(response);
-    if (data != MAP_FAILED) munmap(data, sizeof(*data));
-    // повторный unlink безвреден, нужен при ранней ошибке
-    shm_unlink(names.shm);
-    sem_unlink(names.request);
-    sem_unlink(names.response);
-    return exit_code;
 }
